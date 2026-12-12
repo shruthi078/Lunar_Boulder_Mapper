@@ -238,6 +238,7 @@ export function App() {
     () => storedManifest.coverage,
   );
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [localPreviewUrls, setLocalPreviewUrls] = useState<Record<string, string>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -380,13 +381,16 @@ export function App() {
   useEffect(() => {
     if (!activeJob || activeJob.status === 'completed' || activeJob.status === 'failed') return;
     let cancelled = false;
+    let pollAttempt = 0;
     pollFailureCountRef.current = 0;
     const schedule = () => {
+      const delayMs = pollAttempt < 4 ? 250 : pollAttempt < 10 ? 500 : 1000;
+      pollAttempt += 1;
       pollTimerRef.current = window.setTimeout(async () => {
         if (cancelled) return;
         const more = await pollJobOnce(activeJob.job_id);
         if (!cancelled && more) schedule();
-      }, 1200);
+      }, delayMs);
     };
     schedule();
     return () => {
@@ -611,6 +615,7 @@ export function App() {
   async function handleUploadRaster() {
     if (!pendingFile) return;
     setIsUploading(true);
+    setUploadProgress(0);
     setUploadError(null);
     try {
       const parsedGsd = Number(gsdInput);
@@ -630,7 +635,7 @@ export function App() {
           image_to_lunar: storedManifest.image_to_lunar,
         };
         manifestToSend = new File(
-          [JSON.stringify(autoManifest, null, 2)],
+          [JSON.stringify(autoManifest)],
           `${pendingFile.name}.json`,
           { type: 'application/json' },
         );
@@ -643,10 +648,15 @@ export function App() {
         gsdYMPerPx: effectiveGsd ? String(effectiveGsd) : undefined,
         coverage: coverageInput,
         overwrite: true,
+        onProgress: ({ percent }) => setUploadProgress(percent),
       });
       if (!/\.tiff?$/i.test(pendingFile.name)) {
         const blobUrl = URL.createObjectURL(pendingFile);
-        setLocalPreviewUrls((prev) => ({ ...prev, [resp.image_id]: blobUrl }));
+        setLocalPreviewUrls((prev) => {
+          const oldUrl = prev[resp.image_id];
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          return { ...prev, [resp.image_id]: blobUrl };
+        });
       }
       setImages((prev) => [
         resp.metadata,
@@ -661,6 +671,7 @@ export function App() {
       setUploadError(err instanceof ApiError ? err.message : 'Upload failed.');
     } finally {
       setIsUploading(false);
+      setUploadProgress(null);
     }
   }
 
@@ -1666,6 +1677,21 @@ export function App() {
                     </select>
                   </label>
 
+                  {isUploading && uploadProgress !== null && (
+                    <div className="flex flex-col gap-1">
+                      <div className="flex justify-between font-mono text-[10px] text-sky-300">
+                        <span>{uploadProgress < 100 ? 'Uploading raster…' : 'Validating raster on server…'}</span>
+                        <span>{uploadProgress}%</span>
+                      </div>
+                      <div className="h-1.5 w-full rounded bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-sky-400 transition-all duration-150"
+                          style={{ width: `${uploadProgress}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <button
                       type="button"
@@ -1674,7 +1700,13 @@ export function App() {
                       className="ms-btn-secondary text-xs py-2"
                     >
                       <Upload className="w-3.5 h-3.5" />
-                      <span>{isUploading ? 'Uploading…' : 'Upload Raster'}</span>
+                      <span>
+                        {isUploading
+                          ? uploadProgress !== null
+                            ? `Uploading ${uploadProgress}%`
+                            : 'Uploading…'
+                          : 'Upload Raster'}
+                      </span>
                     </button>
                     {jobIsRunning ? (
                       <div className="flex items-center gap-1.5">

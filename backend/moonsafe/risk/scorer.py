@@ -279,16 +279,29 @@ def compute_risk_grid(
 
     cells: list[dict[str, Any]] = []
     class_counts = {"safe": 0, "caution": 0, "unsafe": 0, "uncertain": 0}
+    axis_aligned_px_grid = grid_frame == "image_px"
+    width_f = float(width_px)
+    height_f = float(height_px)
+    cell_area_px = step_x * step_y
 
     for iy in iy_range:
         y0 = iy * step_y
         y1 = (iy + 1) * step_y
+        if axis_aligned_px_grid:
+            iy_overlap = (y1 if y1 < height_f else height_f) - (y0 if y0 > 0.0 else 0.0)
         for ix in ix_range:
             x0 = ix * step_x
             x1 = (ix + 1) * step_x
             cell_id = f"cell_{ix}_{iy}"
 
-            geom_cov = cell_footprint_coverage(footprint, x0, y0, x1, y1)
+            if axis_aligned_px_grid:
+                if iy_overlap <= 0.0 or cell_area_px <= 0.0:
+                    geom_cov = 0.0
+                else:
+                    ix_overlap = (x1 if x1 < width_f else width_f) - (x0 if x0 > 0.0 else 0.0)
+                    geom_cov = max(0.0, min(1.0, (ix_overlap * iy_overlap) / cell_area_px)) if ix_overlap > 0.0 else 0.0
+            else:
+                geom_cov = cell_footprint_coverage(footprint, x0, y0, x1, y1)
             if geom_cov <= 1e-9 and (ix, iy) not in cell_detections:
                 continue
 

@@ -14,7 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from fastapi import FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from ..dotenv import load_project_dotenv
 
@@ -43,6 +43,20 @@ from .schemas import (
 from .storage import LocalFileJobStore, StorageBackend
 
 _SUPPORTED_RASTER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer
+
+
+async def _stream_upload_to_file(upload: UploadFile, dest: Path) -> int:
+    """Stream an UploadFile to disk in chunks so large rasters are not buffered in RAM."""
+    total_bytes = 0
+    with dest.open("wb") as out:
+        while True:
+            chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            out.write(chunk)
+            total_bytes += len(chunk)
+    return total_bytes
 
 
 def _job_status_payload(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -72,17 +86,32 @@ def _render_preview_png(image_path: Path, max_dim: int) -> tuple[bytes, int, int
 
     try:
         with Image.open(image_path) as img:
+            if img.format == "JPEG" and max(img.size) > max_dim:
+                # Let libjpeg decode directly at a reduced DCT scale for fast previews.
+                img.draft("L" if img.mode == "L" else "RGB", (max_dim, max_dim))
             if img.mode in {"I;16", "I;16B", "I;16L", "I", "F"}:
                 # Normalize 16-bit / float NAC rasters into 8-bit grayscale for browser preview.
                 float_img = img.convert("F")
                 if max(float_img.size) > max_dim:
                     float_img.thumbnail((max_dim, max_dim))
-                lo, hi = float_img.getextrema()
-                if hi > lo:
-                    scale = 255.0 / (hi - lo)
-                    img = ImageMath.lambda_eval(lambda a: (a["x"] - lo) * scale, x=float_img).convert("L")
-                else:
-                    img = float_img.convert("L")
+                try:
+                    import numpy as np
+
+                    arr = np.asarray(float_img, dtype=np.float32)
+                    lo = float(arr.min())
+                    hi = float(arr.max())
+                    if hi > lo:
+                        norm = np.clip((arr - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
+                    else:
+                        norm = np.zeros(arr.shape, dtype=np.uint8)
+                    img = Image.fromarray(norm, mode="L")
+                except ImportError:
+                    lo, hi = float_img.getextrema()
+                    if hi > lo:
+                        scale = 255.0 / (hi - lo)
+                        img = ImageMath.lambda_eval(lambda a: (a["x"] - lo) * scale, x=float_img).convert("L")
+                    else:
+                        img = float_img.convert("L")
             else:
                 if img.mode not in {"L", "RGB", "RGBA"}:
                     img = img.convert("RGB")
@@ -130,13 +159,18 @@ def create_app(
     risk_port: RiskGridPort = risk_calculator or DefaultRiskGridAdapter()
     advisor_port: LandingAdvisorPort = landing_advisor or DefaultLandingAdvisorAdapter()
 
+    try:
+        job_workers = max(1, int(os.environ.get("MOONSAFE_JOB_WORKERS", "2")))
+    except ValueError:
+        job_workers = 2
+
     runner = JobRunner(
         store=store,
         detector=detector_port,
         geo_mapper=geo_port,
         risk_calculator=risk_port,
         landing_advisor=advisor_port,
-        max_workers=1,
+        max_workers=job_workers,
         check_detector_on_submit=check_detector_on_submit,
     )
 
@@ -202,10 +236,6 @@ def create_app(
                 details={"filename": filename, "supported_extensions": sorted(_SUPPORTED_RASTER_EXTENSIONS)},
             )
 
-        image_bytes = await file.read()
-        if not image_bytes:
-            raise UnsupportedImageryError("Uploaded image file is empty")
-
         manifest_bytes = await manifest.read() if manifest is not None else None
         explicit_meta: Mapping[str, Any] | None = None
         if metadata_json is not None and metadata_json.strip():
@@ -217,10 +247,19 @@ def create_app(
                 raise UnsupportedImageryError("metadata_json must decode to a JSON object")
             explicit_meta = dict(parsed)
 
-        with tempfile.TemporaryDirectory(prefix="moonsafe_upload_") as tmp_dir:
+        # Stage on the same filesystem as LocalFileJobStore when available so final storage is an O(1) move.
+        stage_parent: Path | None = None
+        if hasattr(store, "root_dir") and isinstance(getattr(store, "root_dir"), Path):
+            stage_parent = store.root_dir
+            stage_parent.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix="moonsafe_upload_", dir=stage_parent) as tmp_dir:
             tmp_path = Path(tmp_dir)
             tmp_image = tmp_path / filename
-            tmp_image.write_bytes(image_bytes)
+            total_bytes = await _stream_upload_to_file(file, tmp_image)
+            if total_bytes == 0:
+                raise UnsupportedImageryError("Uploaded image file is empty")
+
             tmp_manifest: Path | None = None
             if manifest_bytes is not None:
                 tmp_manifest = tmp_path / f"{filename}.json"
@@ -228,27 +267,37 @@ def create_app(
 
             metadata = ingestor_port.load(tmp_image, manifest_path=tmp_manifest, metadata=explicit_meta)
 
-        # Avoid silent overwrite when different uploads share a filename without an explicit image_id.
-        has_explicit_id = bool(explicit_meta and explicit_meta.get("image_id"))
-        if not has_explicit_id and manifest_bytes is not None:
-            try:
-                has_explicit_id = bool(json.loads(manifest_bytes.decode("utf-8")).get("image_id"))
-            except Exception:
-                has_explicit_id = False
+            # Avoid silent overwrite when different uploads share a filename without an explicit image_id.
+            has_explicit_id = bool(explicit_meta and explicit_meta.get("image_id"))
+            if not has_explicit_id and manifest_bytes is not None:
+                try:
+                    has_explicit_id = bool(json.loads(manifest_bytes.decode("utf-8")).get("image_id"))
+                except Exception:
+                    has_explicit_id = False
 
-        image_id = metadata["image_id"]
-        if not has_explicit_id and not overwrite:
-            image_id = f"{metadata['image_id']}_{uuid.uuid4().hex[:8]}"
-            metadata = {**metadata, "image_id": image_id}
+            image_id = metadata["image_id"]
+            if not has_explicit_id and not overwrite:
+                image_id = f"{metadata['image_id']}_{uuid.uuid4().hex[:8]}"
+                metadata = {**metadata, "image_id": image_id}
 
-        stored = store.save_image(
-            image_id,
-            filename,
-            image_bytes,
-            metadata,
-            manifest_bytes=manifest_bytes,
-            overwrite=overwrite,
-        )
+            if hasattr(store, "save_image_from_path"):
+                stored = store.save_image_from_path(
+                    image_id,
+                    filename,
+                    tmp_image,
+                    metadata,
+                    manifest_bytes=manifest_bytes,
+                    overwrite=overwrite,
+                )
+            else:
+                stored = store.save_image(
+                    image_id,
+                    filename,
+                    tmp_image.read_bytes(),
+                    metadata,
+                    manifest_bytes=manifest_bytes,
+                    overwrite=overwrite,
+                )
         for stale_preview in stored.image_path.parent.glob(".preview_*.png"):
             stale_preview.unlink(missing_ok=True)
         return format_image_response(stored.metadata, created_at=stored.created_at)
@@ -277,9 +326,8 @@ def create_app(
         stored = store.get_image(image_id)
         cache_path = stored.image_path.parent / f".preview_{max_dim}.png"
         if cache_path.is_file():
-            png_bytes = cache_path.read_bytes()
-            return Response(
-                content=png_bytes,
+            return FileResponse(
+                cache_path,
                 media_type="image/png",
                 headers={
                     "X-MoonSafe-Image-Id": stored.image_id,

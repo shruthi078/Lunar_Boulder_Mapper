@@ -253,12 +253,18 @@ def extract_ml_landing_candidates(
     pad_x = min(width_px * 0.35, max(rx, width_px * 0.08))
     pad_y = min(height_px * 0.35, max(ry, height_px * 0.08))
     steps = 13
+    inv_rx = 1.0 / max(1e-6, rx)
+    inv_ry = 1.0 / max(1e-6, ry)
 
     evaluated: list[dict[str, Any]] = []
     for iy in range(steps):
         cy = pad_y + ((height_px - 2.0 * pad_y) * iy) / max(1, steps - 1)
+        cy_min = cy - ry
+        cy_max = cy + ry
         for ix in range(steps):
             cx = pad_x + ((width_px - 2.0 * pad_x) * ix) / max(1, steps - 1)
+            cx_min = cx - rx
+            cx_max = cx + rx
 
             inside_count = 0
             buffer_count = 0
@@ -266,7 +272,7 @@ def extract_ml_landing_candidates(
             min_norm_dist = float("inf")
 
             for bx, by, est_size, _conf in det_points:
-                norm_d = math.hypot((bx - cx) / max(1e-6, rx), (by - cy) / max(1e-6, ry))
+                norm_d = math.hypot((bx - cx) * inv_rx, (by - cy) * inv_ry)
                 if norm_d < min_norm_dist:
                     min_norm_dist = norm_d
                 if norm_d <= 1.0:
@@ -280,6 +286,8 @@ def extract_ml_landing_candidates(
 
             counts = {"safe": 0, "caution": 0, "unsafe": 0, "uncertain": 0}
             for rect, cls_name in cell_rects:
+                if rect[2] < cx_min or rect[0] > cx_max or rect[3] < cy_min or rect[1] > cy_max:
+                    continue
                 if _ellipse_intersects_rect(cx, cy, rx, ry, rect):
                     if cls_name in counts:
                         counts[cls_name] += 1
@@ -392,14 +400,26 @@ def _open_normalized_rgb(image_path: str) -> Any:
 
     with Image.open(image_path) as img:
         if img.mode in {"I;16", "I;16B", "I;16L", "I", "F"}:
-            float_img = img.convert("F")
-            lo, hi = float_img.getextrema()
-            if hi > lo:
-                scale = 255.0 / (hi - lo)
-                norm = ImageMath.lambda_eval(lambda a: (a["x"] - lo) * scale, x=float_img).convert("L")
-            else:
-                norm = float_img.convert("L")
-            return norm.convert("RGB")
+            try:
+                import numpy as np
+
+                arr = np.asarray(img, dtype=np.float32)
+                lo = float(arr.min())
+                hi = float(arr.max())
+                if hi > lo:
+                    norm_arr = np.clip((arr - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
+                else:
+                    norm_arr = np.zeros(arr.shape, dtype=np.uint8)
+                return Image.fromarray(norm_arr, mode="L").convert("RGB")
+            except ImportError:
+                float_img = img.convert("F")
+                lo, hi = float_img.getextrema()
+                if hi > lo:
+                    scale = 255.0 / (hi - lo)
+                    norm = ImageMath.lambda_eval(lambda a: (a["x"] - lo) * scale, x=float_img).convert("L")
+                else:
+                    norm = float_img.convert("L")
+                return norm.convert("RGB")
         return img.convert("RGB")
 
 
@@ -482,9 +502,9 @@ def render_landing_briefing_png(
     buf = io.BytesIO()
     fmt = image_format.upper()
     if fmt == "JPEG":
-        canvas.save(buf, format="JPEG", quality=82, optimize=True)
+        canvas.save(buf, format="JPEG", quality=82)
     else:
-        canvas.save(buf, format="PNG", optimize=True)
+        canvas.save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 

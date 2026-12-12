@@ -78,21 +78,26 @@ def generate_tile_windows(
 
 def box_iou_and_ios(box_a: Sequence[float], box_b: Sequence[float]) -> tuple[float, float]:
     """Return (IoU, IoS) where IoS = intersection / min(area_a, area_b)."""
-    ax1, ay1, ax2, ay2 = (float(v) for v in box_a)
-    bx1, by1, bx2, by2 = (float(v) for v in box_b)
+    ax1, ay1, ax2, ay2 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+    bx1, by1, bx2, by2 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
 
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if bx1 >= ax2 or bx2 <= ax1 or by1 >= ay2 or by2 <= ay1:
+        return (0.0, 0.0)
+
+    ix1 = ax1 if ax1 > bx1 else bx1
+    iy1 = ay1 if ay1 > by1 else by1
+    ix2 = ax2 if ax2 < bx2 else bx2
+    iy2 = ay2 if ay2 < by2 else by2
+    inter = (ix2 - ix1) * (iy2 - iy1)
     if inter <= 0.0:
         return (0.0, 0.0)
 
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    area_a = (ax2 - ax1) * (ay2 - ay1)
+    area_b = (bx2 - bx1) * (by2 - by1)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return (0.0, 0.0)
     union = area_a + area_b - inter
-    min_area = min(area_a, area_b)
+    min_area = area_a if area_a < area_b else area_b
     iou = inter / union if union > 0.0 else 0.0
     ios = inter / min_area if min_area > 0.0 else 0.0
     return (iou, ios)
@@ -128,46 +133,81 @@ def merge_tile_detections(
 
     if strategy == "nms":
         kept: list[dict[str, Any]] = []
+        kept_boxes: list[tuple[float, float, float, float, float]] = []
         for candidate in ordered:
-            c_box = candidate["bbox_px"]
+            raw_box = candidate["bbox_px"]
+            cx1, cy1, cx2, cy2 = float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3])
+            c_area = max(0.0, cx2 - cx1) * max(0.0, cy2 - cy1)
             is_dup = False
-            for existing in kept:
-                iou, ios = box_iou_and_ios(c_box, existing["bbox_px"])
+            for ex1, ey1, ex2, ey2, e_area in kept_boxes:
+                if cx1 >= ex2 or cx2 <= ex1 or cy1 >= ey2 or cy2 <= ey1:
+                    continue
+                inter = (min(cx2, ex2) - max(cx1, ex1)) * (min(cy2, ey2) - max(cy1, ey1))
+                if inter <= 0.0:
+                    continue
+                union = c_area + e_area - inter
+                min_area = c_area if c_area < e_area else e_area
+                iou = inter / union if union > 0.0 else 0.0
+                ios = inter / min_area if min_area > 0.0 else 0.0
                 if iou >= iou_threshold or ios >= ios_threshold:
                     is_dup = True
                     break
             if not is_dup:
                 kept.append(candidate)
+                kept_boxes.append((cx1, cy1, cx2, cy2, c_area))
                 if len(kept) >= max_detections:
                     break
         return kept
 
-    # Weighted box fusion (WBF) over overlapping tile predictions.
+    # Weighted box fusion (WBF) over overlapping tile predictions with O(1) running sums.
     clusters: list[list[dict[str, Any]]] = []
     cluster_rep_boxes: list[list[float]] = []
+    cluster_w_sums: list[float] = []
+    cluster_weighted_coords: list[list[float]] = []
 
     for candidate in ordered:
-        c_box = [float(v) for v in candidate["bbox_px"]]
+        raw_box = candidate["bbox_px"]
+        cx1, cy1, cx2, cy2 = float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3])
+        c_area = max(0.0, cx2 - cx1) * max(0.0, cy2 - cy1)
         matched_idx: int | None = None
         best_iou = -1.0
         for idx, rep_box in enumerate(cluster_rep_boxes):
-            iou, ios = box_iou_and_ios(c_box, rep_box)
+            rx1, ry1, rx2, ry2 = rep_box
+            if cx1 >= rx2 or cx2 <= rx1 or cy1 >= ry2 or cy2 <= ry1:
+                continue
+            inter = (min(cx2, rx2) - max(cx1, rx1)) * (min(cy2, ry2) - max(cy1, ry1))
+            if inter <= 0.0:
+                continue
+            r_area = max(0.0, rx2 - rx1) * max(0.0, ry2 - ry1)
+            union = c_area + r_area - inter
+            min_area = c_area if c_area < r_area else r_area
+            iou = inter / union if union > 0.0 else 0.0
+            ios = inter / min_area if min_area > 0.0 else 0.0
             if (iou >= iou_threshold or ios >= ios_threshold) and iou > best_iou:
                 best_iou = iou
                 matched_idx = idx
 
+        w = max(1e-6, float(candidate["confidence"]))
         if matched_idx is None:
             clusters.append([candidate])
-            cluster_rep_boxes.append(c_box)
+            cluster_rep_boxes.append([cx1, cy1, cx2, cy2])
+            cluster_w_sums.append(w)
+            cluster_weighted_coords.append([cx1 * w, cy1 * w, cx2 * w, cy2 * w])
         else:
-            cluster = clusters[matched_idx]
-            cluster.append(candidate)
-            total_w = sum(max(1e-6, float(d["confidence"])) for d in cluster)
-            fused = [
-                sum(float(d["bbox_px"][axis]) * max(1e-6, float(d["confidence"])) for d in cluster) / total_w
-                for axis in range(4)
+            clusters[matched_idx].append(candidate)
+            total_w = cluster_w_sums[matched_idx] + w
+            cluster_w_sums[matched_idx] = total_w
+            wc = cluster_weighted_coords[matched_idx]
+            wc[0] += cx1 * w
+            wc[1] += cy1 * w
+            wc[2] += cx2 * w
+            wc[3] += cy2 * w
+            cluster_rep_boxes[matched_idx] = [
+                wc[0] / total_w,
+                wc[1] / total_w,
+                wc[2] / total_w,
+                wc[3] / total_w,
             ]
-            cluster_rep_boxes[matched_idx] = fused
 
     merged: list[dict[str, Any]] = []
     for cluster, fused_box in zip(clusters, cluster_rep_boxes):

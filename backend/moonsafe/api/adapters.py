@@ -124,12 +124,20 @@ class DefaultDetectorAdapter:
 
     def __init__(self, weights_path: str | Path | None = None) -> None:
         self._weights_path = Path(weights_path) if weights_path is not None else None
+        self._cached_fn: Any | None = None
+        self._cached_params: frozenset[str] = frozenset()
 
-    def _find_detector_callable(self) -> Any | None:
-        return _resolve_callable(
+    def _find_detector_callable(self) -> tuple[Any | None, frozenset[str]]:
+        if self._cached_fn is not None:
+            return (self._cached_fn, self._cached_params)
+        fn = _resolve_callable(
             ("moonsafe.detect", "moonsafe.detector", "moonsafe.detect.detector"),
             ("detect_boulders", "run_detection", "detect"),
         )
+        if fn is not None:
+            self._cached_fn = fn
+            self._cached_params = frozenset(inspect.signature(fn).parameters)
+        return (self._cached_fn, self._cached_params)
 
     def check_available(self) -> None:
         if self._weights_path is not None and not self._weights_path.is_file():
@@ -137,14 +145,13 @@ class DefaultDetectorAdapter:
                 f"Configured detector weights file does not exist: {self._weights_path}",
                 details={"weights_path": str(self._weights_path)},
             )
-        detect_fn = self._find_detector_callable()
+        detect_fn, params = self._find_detector_callable()
         if detect_fn is None:
             raise MissingModelWeightsError(
                 "Boulder detector module/weights are not available; install trained YOLO weights before running detection.",
                 details={"weights_path": str(self._weights_path) if self._weights_path else None},
             )
-        sig = inspect.signature(detect_fn)
-        if "weights_path" in sig.parameters and self._weights_path is None:
+        if "weights_path" in params and self._weights_path is None:
             raise MissingModelWeightsError(
                 "MOONSAFE_WEIGHTS_PATH is not configured; set MOONSAFE_WEIGHTS_PATH to trained YOLO weights before running detection.",
                 details={"weights_path": None},
@@ -158,15 +165,14 @@ class DefaultDetectorAdapter:
         options: Mapping[str, Any] | None = None,
     ) -> Sequence[Mapping[str, Any]]:
         self.check_available()
-        detect_fn = self._find_detector_callable()
+        detect_fn, params = self._find_detector_callable()
         assert detect_fn is not None
         kwargs: dict[str, Any] = {}
-        sig = inspect.signature(detect_fn)
-        if "image_metadata" in sig.parameters:
+        if "image_metadata" in params:
             kwargs["image_metadata"] = image_metadata
-        if "weights_path" in sig.parameters and self._weights_path is not None:
+        if "weights_path" in params and self._weights_path is not None:
             kwargs["weights_path"] = self._weights_path
-        if "options" in sig.parameters and options is not None:
+        if "options" in params and options is not None:
             kwargs["options"] = dict(options)
         try:
             return detect_fn(image_path, **kwargs)
@@ -177,11 +183,21 @@ class DefaultDetectorAdapter:
 class DefaultRiskGridAdapter:
     """Discovers the integrated risk-grid module when present."""
 
-    def _find_risk_callable(self) -> Any | None:
-        return _resolve_callable(
+    def __init__(self) -> None:
+        self._cached_fn: Any | None = None
+        self._cached_params: frozenset[str] = frozenset()
+
+    def _find_risk_callable(self) -> tuple[Any | None, frozenset[str]]:
+        if self._cached_fn is not None:
+            return (self._cached_fn, self._cached_params)
+        fn = _resolve_callable(
             ("moonsafe.risk", "moonsafe.risk_grid", "moonsafe.risk.grid"),
             ("compute_risk_grid", "build_risk_grid", "evaluate_risk_grid"),
         )
+        if fn is not None:
+            self._cached_fn = fn
+            self._cached_params = frozenset(inspect.signature(fn).parameters)
+        return (self._cached_fn, self._cached_params)
 
     def compute_risk_grid(
         self,
@@ -190,15 +206,14 @@ class DefaultRiskGridAdapter:
         *,
         threshold_config: Mapping[str, Any],
     ) -> dict[str, Any]:
-        risk_fn = self._find_risk_callable()
+        risk_fn, params = self._find_risk_callable()
         if risk_fn is None:
             raise RiskModuleUnavailableError(
                 "Risk-grid module (moonsafe.risk) is not integrated in this environment yet."
             )
-        sig = inspect.signature(risk_fn)
-        if "threshold_config" in sig.parameters:
+        if "threshold_config" in params:
             result = risk_fn(image_metadata, detections, threshold_config=threshold_config)
-        elif "thresholds" in sig.parameters:
+        elif "thresholds" in params:
             result = risk_fn(image_metadata, detections, thresholds=threshold_config)
         else:
             result = risk_fn(image_metadata, detections, threshold_config)

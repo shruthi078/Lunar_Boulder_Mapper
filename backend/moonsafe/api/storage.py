@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
-from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +65,7 @@ class LocalFileJobStore:
         self._images_dir = self.root_dir / "images"
         self._jobs_dir = self.root_dir / "jobs"
         self._lock = threading.RLock()
+        self._job_json_cache: dict[str, str] = {}
 
     @staticmethod
     def _safe_id(value: str) -> str:
@@ -78,6 +79,43 @@ class LocalFileJobStore:
 
     def _job_file(self, job_id: str) -> Path:
         return self._jobs_dir / f"{self._safe_id(job_id)}.json"
+
+    def _write_image_metadata(
+        self,
+        img_dir: Path,
+        image_id: str,
+        filename: str,
+        image_path: Path,
+        metadata: Mapping[str, Any],
+        *,
+        manifest_bytes: bytes | None = None,
+    ) -> StoredImage:
+        manifest_path: Path | None = None
+        if manifest_bytes is not None:
+            manifest_path = img_dir / "manifest.json"
+            manifest_path.write_bytes(manifest_bytes)
+
+        created_at = utc_now_iso()
+        record = {
+            "image_id": image_id,
+            "filename": filename,
+            "image_file": image_path.name,
+            "manifest_file": manifest_path.name if manifest_path is not None else None,
+            "metadata": dict(metadata),
+            "created_at": created_at,
+        }
+        (img_dir / "metadata.json").write_text(
+            json.dumps(record, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        return StoredImage(
+            image_id=image_id,
+            filename=filename,
+            image_path=image_path,
+            manifest_path=manifest_path,
+            metadata=dict(metadata),
+            created_at=created_at,
+        )
 
     def save_image(
         self,
@@ -99,29 +137,43 @@ class LocalFileJobStore:
             ext = Path(filename).suffix or ".bin"
             image_path = img_dir / f"source{ext}"
             image_path.write_bytes(image_bytes)
+            return self._write_image_metadata(
+                img_dir,
+                image_id,
+                filename,
+                image_path,
+                metadata,
+                manifest_bytes=manifest_bytes,
+            )
 
-            manifest_path: Path | None = None
-            if manifest_bytes is not None:
-                manifest_path = img_dir / "manifest.json"
-                manifest_path.write_bytes(manifest_bytes)
+    def save_image_from_path(
+        self,
+        image_id: str,
+        filename: str,
+        source_path: Path,
+        metadata: Mapping[str, Any],
+        *,
+        manifest_bytes: bytes | None = None,
+        overwrite: bool = False,
+    ) -> StoredImage:
+        """Persist an already-staged image file by moving it instead of copying bytes in RAM."""
+        with self._lock:
+            img_dir = self._image_dir(image_id)
+            meta_path = img_dir / "metadata.json"
+            if meta_path.exists() and not overwrite:
+                raise ImageConflictError(image_id)
 
-            created_at = utc_now_iso()
-            record = {
-                "image_id": image_id,
-                "filename": filename,
-                "image_file": image_path.name,
-                "manifest_file": manifest_path.name if manifest_path is not None else None,
-                "metadata": dict(metadata),
-                "created_at": created_at,
-            }
-            meta_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
-            return StoredImage(
-                image_id=image_id,
-                filename=filename,
-                image_path=image_path,
-                manifest_path=manifest_path,
-                metadata=dict(metadata),
-                created_at=created_at,
+            img_dir.mkdir(parents=True, exist_ok=True)
+            ext = Path(filename).suffix or ".bin"
+            image_path = img_dir / f"source{ext}"
+            shutil.move(str(source_path), str(image_path))
+            return self._write_image_metadata(
+                img_dir,
+                image_id,
+                filename,
+                image_path,
+                metadata,
+                manifest_bytes=manifest_bytes,
             )
 
     def _read_stored_image(self, img_dir: Path) -> StoredImage:
@@ -161,23 +213,31 @@ class LocalFileJobStore:
         with self._lock:
             self._jobs_dir.mkdir(parents=True, exist_ok=True)
             job_id = str(job_record["job_id"])
-            record = deepcopy(dict(job_record))
-            self._job_file(job_id).write_text(json.dumps(record, indent=2), encoding="utf-8")
-            return deepcopy(record)
+            serialized = json.dumps(dict(job_record), separators=(",", ":"))
+            self._job_file(job_id).write_text(serialized, encoding="utf-8")
+            self._job_json_cache[job_id] = serialized
+            return json.loads(serialized)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
+            cached = self._job_json_cache.get(job_id)
+            if cached is not None:
+                return json.loads(cached)
             path = self._job_file(job_id)
             if not path.is_file():
                 raise JobNotFoundError(job_id)
-            return json.loads(path.read_text(encoding="utf-8"))
+            serialized = path.read_text(encoding="utf-8")
+            self._job_json_cache[job_id] = serialized
+            return json.loads(serialized)
 
     def update_job(self, job_id: str, **updates: Any) -> dict[str, Any]:
         with self._lock:
             record = self.get_job(job_id)
-            record.update(deepcopy(updates))
-            self._job_file(job_id).write_text(json.dumps(record, indent=2), encoding="utf-8")
-            return deepcopy(record)
+            record.update(updates)
+            serialized = json.dumps(record, separators=(",", ":"))
+            self._job_file(job_id).write_text(serialized, encoding="utf-8")
+            self._job_json_cache[job_id] = serialized
+            return json.loads(serialized)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:

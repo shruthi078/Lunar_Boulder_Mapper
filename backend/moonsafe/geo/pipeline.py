@@ -13,7 +13,7 @@ from ._validation import (
     validate_bbox_px,
     validate_image_metadata,
 )
-from .coordinates import transform_pixel_to_lunar, validate_lunar_transform
+from .coordinates import ValidatedLunarAffine, format_lunar_position, validate_lunar_transform
 from .size import SUPPORTED_SIZE_METHODS, estimate_projected_size
 
 
@@ -83,25 +83,33 @@ def _extract_raw_detection(raw_detection: Mapping[str, Any], expected_image_id: 
     }
 
 
-def _resolve_gsd(
-    meta: Mapping[str, Any],
+def _prepare_image_geo_context(
     image_metadata: Mapping[str, Any],
     transform: Mapping[str, Any] | None,
     cfg: GeoConfig,
-) -> tuple[float | None, float | None, str]:
-    gsd_x = meta["gsd_x_m_per_px"]
-    gsd_y = meta["gsd_y_m_per_px"]
-    if gsd_x is not None and gsd_y is not None:
-        return (gsd_x, gsd_y, "image_metadata")
+) -> tuple[
+    dict[str, Any],
+    float | None,
+    float | None,
+    str,
+    ValidatedLunarAffine | None,
+    list[str],
+    str,
+]:
+    meta = validate_image_metadata(image_metadata)
+    if transform is not None:
+        candidate = transform
+        transform_source = "explicit_transform"
+        is_explicit = True
+    else:
+        candidate = meta["image_to_lunar"]
+        transform_source = "image_metadata" if candidate is not None else "none"
+        is_explicit = False
 
-    if not cfg.allow_transform_derived_gsd:
-        return (gsd_x, gsd_y, "image_metadata")
-
-    candidate = transform if transform is not None else meta["image_to_lunar"]
-    validated, _ = validate_lunar_transform(
+    validated, failure_reasons = validate_lunar_transform(
         candidate,
         image_metadata,
-        is_explicit_transform=transform is not None,
+        is_explicit_transform=is_explicit,
         explicit_georef_uncertainty_m=cfg.georeferencing_uncertainty_m,
         require_valid_coverage=cfg.require_valid_coverage,
         require_known_georeferencing_uncertainty=cfg.require_known_georeferencing_uncertainty,
@@ -109,29 +117,36 @@ def _resolve_gsd(
         max_gsd_transform_mismatch_ratio=cfg.max_gsd_transform_mismatch_ratio,
         min_determinant=cfg.min_determinant,
     )
-    if validated is None:
-        return (gsd_x, gsd_y, "image_metadata")
 
-    resolved_x = gsd_x if gsd_x is not None else validated.affine_gsd_x_m_per_px
-    resolved_y = gsd_y if gsd_y is not None else validated.affine_gsd_y_m_per_px
-    source = (
-        "image_to_lunar_affine"
-        if (gsd_x is None and gsd_y is None)
-        else "image_metadata_and_affine"
-    )
-    return (resolved_x, resolved_y, source)
+    gsd_x = meta["gsd_x_m_per_px"]
+    gsd_y = meta["gsd_y_m_per_px"]
+    if gsd_x is not None and gsd_y is not None:
+        gsd_source = "image_metadata"
+    elif cfg.allow_transform_derived_gsd and validated is not None:
+        gsd_x = gsd_x if gsd_x is not None else validated.affine_gsd_x_m_per_px
+        gsd_y = gsd_y if gsd_y is not None else validated.affine_gsd_y_m_per_px
+        gsd_source = (
+            "image_to_lunar_affine"
+            if (meta["gsd_x_m_per_px"] is None and meta["gsd_y_m_per_px"] is None)
+            else "image_metadata_and_affine"
+        )
+    else:
+        gsd_source = "image_metadata"
+
+    return (meta, gsd_x, gsd_y, gsd_source, validated, failure_reasons, transform_source)
 
 
-def process_detection(
-    image_metadata: Mapping[str, Any],
+def _process_detection_prepared(
     raw_detection: Mapping[str, Any],
-    *,
-    transform: Mapping[str, Any] | None = None,
-    config: GeoConfig | None = None,
+    meta: Mapping[str, Any],
+    gsd_x: float | None,
+    gsd_y: float | None,
+    gsd_source: str,
+    validated: ValidatedLunarAffine | None,
+    failure_reasons: Sequence[str],
+    transform_source: str,
+    cfg: GeoConfig,
 ) -> dict[str, Any]:
-    """Convert one raw pixel detection and ImageMetadata into the shared Detection shape."""
-    cfg = config or GeoConfig()
-    meta = validate_image_metadata(image_metadata)
     det = _extract_raw_detection(raw_detection, meta["image_id"], meta["width_px"], meta["height_px"])
 
     loc_err_px = (
@@ -139,8 +154,6 @@ def process_detection(
         if det["localization_error_px"] is not None
         else cfg.model_localization_error_px
     )
-
-    gsd_x, gsd_y, gsd_source = _resolve_gsd(meta, image_metadata, transform, cfg)
 
     size_info = estimate_projected_size(
         det["bbox_px"],
@@ -157,17 +170,13 @@ def process_detection(
     x_min, y_min, x_max, y_max = det["bbox_px"]
     center_px = (0.5 * (x_min + x_max), 0.5 * (y_min + y_max))
 
-    position = transform_pixel_to_lunar(
+    position = format_lunar_position(
         center_px,
-        image_metadata,
-        explicit_transform=transform,
+        meta,
+        validated,
+        failure_reasons,
+        transform_source,
         localization_error_px=loc_err_px,
-        georeferencing_uncertainty_m=cfg.georeferencing_uncertainty_m,
-        require_valid_coverage=cfg.require_valid_coverage,
-        require_known_georeferencing_uncertainty=cfg.require_known_georeferencing_uncertainty,
-        max_georeferencing_uncertainty_m=cfg.max_georeferencing_uncertainty_m,
-        max_gsd_transform_mismatch_ratio=cfg.max_gsd_transform_mismatch_ratio,
-        min_determinant=cfg.min_determinant,
     )
 
     return {
@@ -183,6 +192,31 @@ def process_detection(
     }
 
 
+def process_detection(
+    image_metadata: Mapping[str, Any],
+    raw_detection: Mapping[str, Any],
+    *,
+    transform: Mapping[str, Any] | None = None,
+    config: GeoConfig | None = None,
+) -> dict[str, Any]:
+    """Convert one raw pixel detection and ImageMetadata into the shared Detection shape."""
+    cfg = config or GeoConfig()
+    meta, gsd_x, gsd_y, gsd_source, validated, failure_reasons, transform_source = _prepare_image_geo_context(
+        image_metadata, transform, cfg
+    )
+    return _process_detection_prepared(
+        raw_detection,
+        meta,
+        gsd_x,
+        gsd_y,
+        gsd_source,
+        validated,
+        failure_reasons,
+        transform_source,
+        cfg,
+    )
+
+
 def process_detections(
     image_metadata: Mapping[str, Any],
     raw_detections: Iterable[Mapping[str, Any]],
@@ -191,7 +225,21 @@ def process_detections(
     config: GeoConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-convert raw detections for an image into the shared Detection shape."""
+    cfg = config or GeoConfig()
+    meta, gsd_x, gsd_y, gsd_source, validated, failure_reasons, transform_source = _prepare_image_geo_context(
+        image_metadata, transform, cfg
+    )
     return [
-        process_detection(image_metadata, detection, transform=transform, config=config)
+        _process_detection_prepared(
+            detection,
+            meta,
+            gsd_x,
+            gsd_y,
+            gsd_source,
+            validated,
+            failure_reasons,
+            transform_source,
+            cfg,
+        )
         for detection in raw_detections
     ]

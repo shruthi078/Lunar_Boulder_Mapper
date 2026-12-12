@@ -170,7 +170,6 @@ def _pillow_metadata(path: Path) -> tuple[int, int, str, dict[str, Any]]:
                 for tag_id, value in tags.items():
                     name = TiffTags.TAGS_V2.get(tag_id, str(tag_id))
                     metadata[str(name)] = value
-            image.verify()
     except Exception as exc:
         raise ImageIngestionError(f"Could not decode image {path}: {exc}") from exc
     expected = _EXPECTED_FORMATS[path.suffix.lower()]
@@ -272,7 +271,8 @@ def _rasterio_metadata(path: Path) -> tuple[int, int, dict[str, Any]] | None:
 
 
 def _read_dimensions_and_metadata(path: Path) -> tuple[int, int, dict[str, Any]]:
-    raster = _rasterio_metadata(path)
+    is_tiff = path.suffix.lower() in {".tif", ".tiff"}
+    raster = _rasterio_metadata(path) if is_tiff else None
     try:
         width, height, _, pillow_tags = _pillow_metadata(path)
     except ImageIngestionError as pillow_error:
@@ -280,7 +280,7 @@ def _read_dimensions_and_metadata(path: Path) -> tuple[int, int, dict[str, Any]]
             raise pillow_error
         width, height = raster[0], raster[1]
         # A Rasterio-only decode is accepted only for one of the API's TIFF types.
-        if path.suffix.lower() not in {".tif", ".tiff"}:
+        if not is_tiff:
             raise pillow_error
         pillow_tags = {}
 

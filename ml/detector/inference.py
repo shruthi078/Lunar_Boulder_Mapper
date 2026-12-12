@@ -55,18 +55,30 @@ def check_inference_availability(config: DetectorConfig) -> dict[str, Any]:
 
 def _to_uint8_rgb(image: Image.Image) -> np.ndarray:
     """Convert 8-bit, 16-bit, or float NAC imagery to HxWx3 uint8 RGB for YOLO."""
-    if image.mode in {"I;16", "I;16B", "I;16L", "I", "F"}:
+    mode = image.mode
+    if mode == "RGB":
+        return np.ascontiguousarray(np.asarray(image, dtype=np.uint8))
+
+    if mode == "L":
+        arr = np.asarray(image, dtype=np.uint8)
+        return np.stack((arr, arr, arr), axis=-1)
+
+    if mode in {"I;16", "I;16B", "I;16L", "I", "F"}:
         arr = np.asarray(image, dtype=np.float32)
-        lo = float(np.nanmin(arr))
-        hi = float(np.nanmax(arr))
+        if mode == "F":
+            lo = float(np.nanmin(arr))
+            hi = float(np.nanmax(arr))
+        else:
+            lo = float(arr.min())
+            hi = float(arr.max())
         if hi > lo:
             norm = np.clip((arr - lo) * (255.0 / (hi - lo)), 0.0, 255.0).astype(np.uint8)
         else:
             norm = np.zeros(arr.shape, dtype=np.uint8)
-        return np.stack([norm, norm, norm], axis=-1)
+        return np.stack((norm, norm, norm), axis=-1)
 
     rgb = image.convert("RGB")
-    return np.asarray(rgb, dtype=np.uint8)
+    return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
 
 
 _MODEL_CACHE: dict[Path, Any] = {}
@@ -96,6 +108,12 @@ class _UltralyticsTilePredictor:
                 import torch  # type: ignore[import-not-found]
 
                 torch.set_num_threads(1)
+            else:
+                import torch  # type: ignore[import-not-found]
+
+                env_threads = os.environ.get("MOONSAFE_TORCH_THREADS")
+                if env_threads and env_threads.isdigit() and int(env_threads) > 0:
+                    torch.set_num_threads(int(env_threads))
             from ultralytics import YOLO  # type: ignore[import-not-found]
 
             model = YOLO(str(self._weights_path))
@@ -120,19 +138,36 @@ class _UltralyticsTilePredictor:
 
     @staticmethod
     def _extract_result_preds(result: Any) -> list[dict[str, Any]]:
-        preds: list[dict[str, Any]] = []
         boxes = getattr(result, "boxes", None)
         if boxes is None or len(boxes) == 0:
-            return preds
-        xyxy = boxes.xyxy.detach().cpu().tolist()
-        confs = boxes.conf.detach().cpu().tolist()
-        for box, conf in zip(xyxy, confs):
-            preds.append({"bbox_px": [float(v) for v in box], "confidence": float(conf)})
-        return preds
+            return []
+        xyxy_arr = boxes.xyxy.detach().cpu().numpy()
+        confs_arr = boxes.conf.detach().cpu().numpy()
+        return [
+            {
+                "bbox_px": [float(b[0]), float(b[1]), float(b[2]), float(b[3])],
+                "confidence": float(c),
+            }
+            for b, c in zip(xyxy_arr, confs_arr)
+        ]
+
+    @staticmethod
+    def _resolve_batch_chunk_size(total_tiles: int, config: DetectorConfig, chunk_size: int | None) -> int:
+        if chunk_size is not None:
+            return max(1, chunk_size)
+        if os.environ.get("RENDER"):
+            return 1
+        dev = (config.device or "cpu").lower()
+        if dev.startswith("cuda") or dev == "mps":
+            return min(total_tiles, 8)
+        return min(total_tiles, 4)
 
     def __call__(self, tile_rgb: np.ndarray, config: DetectorConfig) -> list[dict[str, Any]]:
+        import torch  # type: ignore[import-not-found]
+
         model = self._load()
-        results = model.predict(source=tile_rgb, **self._predict_kwargs(config))
+        with torch.inference_mode():
+            results = model.predict(source=tile_rgb, **self._predict_kwargs(config))
         preds: list[dict[str, Any]] = []
         for result in results:
             preds.extend(self._extract_result_preds(result))
@@ -143,18 +178,22 @@ class _UltralyticsTilePredictor:
         tiles_rgb: Sequence[np.ndarray],
         config: DetectorConfig,
         *,
-        chunk_size: int = 1,
+        chunk_size: int | None = None,
     ) -> list[list[dict[str, Any]]]:
-        """Run memory-safe tile prediction with cached weights (1 tile at a time on CPU)."""
+        """Run memory-safe batched tile prediction with cached weights."""
         if not tiles_rgb:
             return []
+        import torch  # type: ignore[import-not-found]
+
         model = self._load()
+        resolved_chunk = self._resolve_batch_chunk_size(len(tiles_rgb), config, chunk_size)
         all_preds: list[list[dict[str, Any]]] = []
-        for start in range(0, len(tiles_rgb), chunk_size):
-            batch = list(tiles_rgb[start : start + chunk_size])
-            results = model.predict(source=batch, **self._predict_kwargs(config, batch_size=len(batch)))
-            for result in results:
-                all_preds.append(self._extract_result_preds(result))
+        with torch.inference_mode():
+            for start in range(0, len(tiles_rgb), resolved_chunk):
+                batch = list(tiles_rgb[start : start + resolved_chunk])
+                results = model.predict(source=batch, **self._predict_kwargs(config, batch_size=len(batch)))
+                for result in results:
+                    all_preds.append(self._extract_result_preds(result))
         return all_preds
 
 
@@ -293,39 +332,64 @@ class BoulderDetector:
                 self.config.tile_dimensions,
                 self.config.tile_overlap_ratio,
             )
-            tile_detections: list[dict[str, Any]] = []
-            tile_crops = [rgb[win.y0 : win.y1, win.x0 : win.x1] for win in windows]
-            if hasattr(predictor, "predict_batch"):
-                batch_preds = predictor.predict_batch(tile_crops, self.config)
-            else:
-                batch_preds = [predictor(tile_crop, self.config) for tile_crop in tile_crops]
-
-            for win, preds in zip(windows, batch_preds):
-                for pred in preds:
+            if (
+                self._tile_predictor is None
+                and len(windows) == 1
+                and windows[0].x0 == 0
+                and windows[0].y0 == 0
+                and windows[0].x1 == width_px
+                and windows[0].y1 == height_px
+            ):
+                # Single-tile fast path: avoid slicing copies and O(N^2) cross-tile merge.
+                single_preds = predictor(rgb, self.config)
+                raw_detections = []
+                for pred in single_preds:
                     conf = float(pred["confidence"])
                     if conf < self.config.confidence_threshold:
                         continue
-                    bx1, by1, bx2, by2 = (float(v) for v in pred["bbox_px"])
-                    gx1 = max(0.0, min(float(width_px), bx1 + win.x0))
-                    gy1 = max(0.0, min(float(height_px), by1 + win.y0))
-                    gx2 = max(0.0, min(float(width_px), bx2 + win.x0))
-                    gy2 = max(0.0, min(float(height_px), by2 + win.y0))
+                    bx1, by1, bx2, by2 = pred["bbox_px"]
+                    gx1 = max(0.0, min(float(width_px), float(bx1)))
+                    gy1 = max(0.0, min(float(height_px), float(by1)))
+                    gx2 = max(0.0, min(float(width_px), float(bx2)))
+                    gy2 = max(0.0, min(float(height_px), float(by2)))
                     if gx2 <= gx1 or gy2 <= gy1:
                         continue
-                    tile_detections.append(
-                        {
-                            "bbox_px": [gx1, gy1, gx2, gy2],
-                            "confidence": conf,
-                        }
-                    )
+                    raw_detections.append({"bbox_px": [gx1, gy1, gx2, gy2], "confidence": conf})
+                raw_detections.sort(key=lambda d: d["confidence"], reverse=True)
+            else:
+                tile_detections: list[dict[str, Any]] = []
+                tile_crops = [rgb[win.y0 : win.y1, win.x0 : win.x1] for win in windows]
+                if hasattr(predictor, "predict_batch"):
+                    batch_preds = predictor.predict_batch(tile_crops, self.config)
+                else:
+                    batch_preds = [predictor(tile_crop, self.config) for tile_crop in tile_crops]
 
-            raw_detections = merge_tile_detections(
-                tile_detections,
-                iou_threshold=self.config.merge_iou_threshold,
-                ios_threshold=self.config.merge_ios_threshold,
-                strategy=self.config.merge_strategy,
-                max_detections=self.config.max_detections,
-            )
+                for win, preds in zip(windows, batch_preds):
+                    for pred in preds:
+                        conf = float(pred["confidence"])
+                        if conf < self.config.confidence_threshold:
+                            continue
+                        bx1, by1, bx2, by2 = pred["bbox_px"]
+                        gx1 = max(0.0, min(float(width_px), float(bx1) + win.x0))
+                        gy1 = max(0.0, min(float(height_px), float(by1) + win.y0))
+                        gx2 = max(0.0, min(float(width_px), float(bx2) + win.x0))
+                        gy2 = max(0.0, min(float(height_px), float(by2) + win.y0))
+                        if gx2 <= gx1 or gy2 <= gy1:
+                            continue
+                        tile_detections.append(
+                            {
+                                "bbox_px": [gx1, gy1, gx2, gy2],
+                                "confidence": conf,
+                            }
+                        )
+
+                raw_detections = merge_tile_detections(
+                    tile_detections,
+                    iou_threshold=self.config.merge_iou_threshold,
+                    ios_threshold=self.config.merge_ios_threshold,
+                    strategy=self.config.merge_strategy,
+                    max_detections=self.config.max_detections,
+                )
 
         filtered = [
             det for det in raw_detections if float(det["confidence"]) >= self.config.confidence_threshold

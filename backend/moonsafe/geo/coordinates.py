@@ -259,25 +259,16 @@ def _model_localization_breakdown(
     return (px_breakdown, None)
 
 
-def transform_pixel_to_lunar(
+def format_lunar_position(
     center_px: Sequence[Any],
-    image_metadata: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    validated: ValidatedLunarAffine | None,
+    failure_reasons: Sequence[str],
+    transform_source: str,
     *,
-    explicit_transform: Mapping[str, Any] | None = None,
     localization_error_px: float | Sequence[float] | Mapping[str, Any] | None = None,
-    georeferencing_uncertainty_m: float | None = None,
-    require_valid_coverage: bool = False,
-    require_known_georeferencing_uncertainty: bool = False,
-    max_georeferencing_uncertainty_m: float | None = None,
-    max_gsd_transform_mismatch_ratio: float = 0.25,
-    min_determinant: float = 1e-12,
 ) -> dict[str, Any]:
-    """Transform a pixel center to lunar_local_m if supported and reliable.
-
-    When no valid/reliable lunar transform is available, preserves ``image_px``
-    coordinates, marks ``uncertain=True``, and keeps model localization error
-    separate from georeferencing uncertainty.
-    """
+    """Build the shared position dict from pre-validated metadata and affine transform."""
     if not isinstance(center_px, (list, tuple)) or len(center_px) != 2:
         raise GeoTransformError("center_px must be a 2-element (x_px, y_px) sequence")
     if not is_finite_number(center_px[0]) or not is_finite_number(center_px[1]):
@@ -285,29 +276,7 @@ def transform_pixel_to_lunar(
 
     cx_px = float(center_px[0])
     cy_px = float(center_px[1])
-    meta = validate_image_metadata(image_metadata)
     loc_err_px = parse_xy_error_px(localization_error_px, "localization_error_px")
-
-    if explicit_transform is not None:
-        candidate = explicit_transform
-        transform_source = "explicit_transform"
-        is_explicit = True
-    else:
-        candidate = meta["image_to_lunar"]
-        transform_source = "image_metadata" if candidate is not None else "none"
-        is_explicit = False
-
-    validated, failure_reasons = validate_lunar_transform(
-        candidate,
-        image_metadata,
-        is_explicit_transform=is_explicit,
-        explicit_georef_uncertainty_m=georeferencing_uncertainty_m,
-        require_valid_coverage=require_valid_coverage,
-        require_known_georeferencing_uncertainty=require_known_georeferencing_uncertainty,
-        max_georeferencing_uncertainty_m=max_georeferencing_uncertainty_m,
-        max_gsd_transform_mismatch_ratio=max_gsd_transform_mismatch_ratio,
-        min_determinant=min_determinant,
-    )
 
     px_breakdown, model_loc_m = _model_localization_breakdown(
         loc_err_px,
@@ -370,3 +339,55 @@ def transform_pixel_to_lunar(
             "combination_rule": combination_rule,
         },
     }
+
+
+def transform_pixel_to_lunar(
+    center_px: Sequence[Any],
+    image_metadata: Mapping[str, Any],
+    *,
+    explicit_transform: Mapping[str, Any] | None = None,
+    localization_error_px: float | Sequence[float] | Mapping[str, Any] | None = None,
+    georeferencing_uncertainty_m: float | None = None,
+    require_valid_coverage: bool = False,
+    require_known_georeferencing_uncertainty: bool = False,
+    max_georeferencing_uncertainty_m: float | None = None,
+    max_gsd_transform_mismatch_ratio: float = 0.25,
+    min_determinant: float = 1e-12,
+) -> dict[str, Any]:
+    """Transform a pixel center to lunar_local_m if supported and reliable.
+
+    When no valid/reliable lunar transform is available, preserves ``image_px``
+    coordinates, marks ``uncertain=True``, and keeps model localization error
+    separate from georeferencing uncertainty.
+    """
+    meta = validate_image_metadata(image_metadata)
+
+    if explicit_transform is not None:
+        candidate = explicit_transform
+        transform_source = "explicit_transform"
+        is_explicit = True
+    else:
+        candidate = meta["image_to_lunar"]
+        transform_source = "image_metadata" if candidate is not None else "none"
+        is_explicit = False
+
+    validated, failure_reasons = validate_lunar_transform(
+        candidate,
+        image_metadata,
+        is_explicit_transform=is_explicit,
+        explicit_georef_uncertainty_m=georeferencing_uncertainty_m,
+        require_valid_coverage=require_valid_coverage,
+        require_known_georeferencing_uncertainty=require_known_georeferencing_uncertainty,
+        max_georeferencing_uncertainty_m=max_georeferencing_uncertainty_m,
+        max_gsd_transform_mismatch_ratio=max_gsd_transform_mismatch_ratio,
+        min_determinant=min_determinant,
+    )
+
+    return format_lunar_position(
+        center_px,
+        meta,
+        validated,
+        failure_reasons,
+        transform_source,
+        localization_error_px=localization_error_px,
+    )

@@ -70,6 +70,12 @@ export class ApiError extends Error {
   }
 }
 
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
 export interface UploadImagePayload {
   file: File;
   manifest?: File | null;
@@ -78,6 +84,7 @@ export interface UploadImagePayload {
   gsdYMPerPx?: string;
   coverage?: 'valid' | 'partial' | 'missing' | '';
   overwrite?: boolean;
+  onProgress?: (progress: UploadProgress) => void;
 }
 
 export interface ApiHealthStatus {
@@ -87,7 +94,7 @@ export interface ApiHealthStatus {
   message: string;
 }
 
-function extractErrorMessage(body: unknown, response: Response): string {
+function extractErrorMessage(body: unknown, response: { status: number; statusText: string }): string {
   if (body && typeof body === 'object') {
     if ('detail' in body && typeof body.detail === 'string') {
       return body.detail;
@@ -273,20 +280,168 @@ export async function listImages(signal?: AbortSignal): Promise<ImageMetadata[]>
   return list.map((item) => normalizeImageMetadata(item as unknown as Record<string, unknown>));
 }
 
+function sendFormWithProgress(
+  url: string,
+  form: FormData,
+  onProgress?: (progress: UploadProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ status: number; statusText: string; contentType: string; text: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (onProgress && xhr.upload) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress({
+            loaded: event.loaded,
+            total: event.total,
+            percent: Math.min(100, Math.round((event.loaded / event.total) * 100)),
+          });
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve({
+        status: xhr.status,
+        statusText: xhr.statusText,
+        contentType: xhr.getResponseHeader('content-type') ?? '',
+        text: xhr.responseText ?? '',
+      });
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new TypeError('Network error'));
+    };
+
+    xhr.onabort = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new DOMException('Upload aborted', 'AbortError'));
+    };
+
+    xhr.send(form);
+  });
+}
+
+async function uploadFormWithFallback<T>(
+  path: string,
+  form: FormData,
+  onProgress?: (progress: UploadProgress) => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (typeof XMLHttpRequest === 'undefined') {
+    return requestJsonWithFallback<T>(path, { method: 'POST', body: form, signal });
+  }
+
+  const order: Array<'/api/v1' | '/api'> =
+    detectedApiPrefix === '/api' ? ['/api', '/api/v1'] : ['/api/v1', '/api'];
+
+  let lastError: ApiError | null = null;
+
+  for (let i = 0; i < order.length; i += 1) {
+    const prefix = order[i];
+    const url = buildUrl(prefix, path);
+
+    let res: { status: number; statusText: string; contentType: string; text: string };
+    try {
+      res = await sendFormWithProgress(url, form, onProgress, signal);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      const origin = getConfiguredApiOrigin();
+      const isLocalDev =
+        !origin &&
+        typeof window !== 'undefined' &&
+        (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+      if (isLocalDev && prefix === '/api/v1') {
+        try {
+          res = await sendFormWithProgress(`http://127.0.0.1:8000${prefix}${path}`, form, onProgress, signal);
+        } catch {
+          const detail = err instanceof Error ? err.message : 'Network error';
+          throw new ApiError(
+            `Unable to reach MoonSafe API at same-origin (/api/v1) (${detail}). Connect a FastAPI backend URL in "API Setup" or set VITE_API_BASE_URL.`,
+            0,
+          );
+        }
+      } else {
+        const detail = err instanceof Error ? err.message : 'Network error';
+        const targetHint = origin || 'same-origin (/api/v1)';
+        throw new ApiError(
+          `Unable to reach MoonSafe API at ${targetHint} (${detail}). Connect a FastAPI backend URL in "API Setup" or set VITE_API_BASE_URL.`,
+          0,
+        );
+      }
+    }
+
+    const ok = res.status >= 200 && res.status < 300;
+    const isJson = res.contentType.toLowerCase().includes('application/json');
+    if (ok && !isJson) {
+      lastError = new ApiError(
+        `MoonSafe API route ${prefix}${path} returned ${res.contentType || 'a non-JSON response'}. The configured host may serve the website without a FastAPI backend.`,
+        502,
+      );
+      if (i < order.length - 1) continue;
+      throw lastError;
+    }
+
+    let body: unknown = null;
+    if (isJson && res.text) {
+      try {
+        body = JSON.parse(res.text);
+      } catch {
+        body = null;
+      }
+    }
+
+    if (res.status === 404 && i < order.length - 1) {
+      const msg = extractErrorMessage(body, res);
+      lastError = new ApiError(msg, res.status);
+      continue;
+    }
+
+    if (!ok) {
+      const msg = extractErrorMessage(body, res);
+      throw new ApiError(msg, res.status);
+    }
+
+    if (body === null) {
+      lastError = new ApiError(`MoonSafe API route ${prefix}${path} returned invalid JSON.`, 502);
+      if (i < order.length - 1) continue;
+      throw lastError;
+    }
+
+    detectedApiPrefix = prefix;
+    return body as T;
+  }
+
+  throw lastError ?? new ApiError('MoonSafe API endpoint not found (404)', 404);
+}
+
 export async function uploadImage(
   payload: UploadImagePayload,
   signal?: AbortSignal,
 ): Promise<ImageUploadResponse> {
   const form = new FormData();
-  const safeFileBlob = new Blob([await payload.file.arrayBuffer()], {
-    type: payload.file.type || 'application/octet-stream',
-  });
-  form.append('file', safeFileBlob, payload.file.name);
+  // Append the File directly so the browser streams from disk without duplicating bytes into an ArrayBuffer.
+  form.append('file', payload.file, payload.file.name);
   if (payload.manifest) {
-    const safeManifestBlob = new Blob([await payload.manifest.arrayBuffer()], {
-      type: payload.manifest.type || 'application/json',
-    });
-    form.append('manifest', safeManifestBlob, payload.manifest.name);
+    form.append('manifest', payload.manifest, payload.manifest.name);
   }
   form.append('overwrite', String(payload.overwrite ?? true));
 
@@ -311,11 +466,12 @@ export async function uploadImage(
     form.append('metadata_json', JSON.stringify(inlineMeta));
   }
 
-  const raw = await requestJsonWithFallback<Record<string, unknown>>('/images', {
-    method: 'POST',
-    body: form,
+  const raw = await uploadFormWithFallback<Record<string, unknown>>(
+    '/images',
+    form,
+    payload.onProgress,
     signal,
-  });
+  );
 
   if (raw && typeof raw === 'object' && 'metadata' in raw && raw.metadata && typeof raw.metadata === 'object') {
     const metadata = normalizeImageMetadata(raw.metadata as Record<string, unknown>);
